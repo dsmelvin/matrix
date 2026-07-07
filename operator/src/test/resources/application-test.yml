@@ -1,0 +1,12 @@
+spring:
+  shell:
+    noninteractive:
+      enabled: false
+  ai:
+    mcp:
+      client:
+        annotation-scanner:
+          enabled: false
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %highlight(%-5level) [%thread] %cyan(%class{0}.java:%line) - %msg%n"
