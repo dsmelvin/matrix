@@ -23,6 +23,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Minimal local HTTP/HTTPS forward proxy that only lets requests through to allow-listed hosts.
@@ -30,7 +32,7 @@ import java.util.Locale;
  * The OS sandbox can only block the network as a whole (or allow a single local port), so the sandboxed command is
  * limited to reaching this proxy and the proxy decides per host. Supports {@code CONNECT host:port} (HTTPS) and plain
  * HTTP requests with an absolute URI. Entries are host names or URLs; {@code example.com} matches exactly,
- * {@code *.example.com} matches any sub domain. Hosts resolving to loopback / link-local addresses are always refused
+ * {@code *.example.com} matches any sub domain as well as {@code example.com} itself. Hosts resolving to loopback / link-local addresses are always refused
  * (and private addresses unless the host is listed by name), so an allowed name cannot be used to reach local
  * services or cloud metadata endpoints.
  */
@@ -40,6 +42,8 @@ final class HostAllowListProxy implements AutoCloseable {
     private static final int MAX_HEADER_BYTES = 64 * 1024;
 
     private final List<String> allowed;
+    /** Exact host names the user answered "all" for; kept until the application exits. */
+    private final Set<String> sessionGranted = ConcurrentHashMap.newKeySet();
     private final ServerSocket server;
     private final ServerSocketChannel unixServer;
     private final Path socketPath;
@@ -103,7 +107,10 @@ final class HostAllowListProxy implements AutoCloseable {
         boolean matches(String host) {
             String h = host.toLowerCase(Locale.ROOT);
             if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
-            return pattern.startsWith("*.") ? h.endsWith(pattern.substring(1)) : pattern.equals(h);
+            if (!pattern.startsWith("*.")) return pattern.equals(h);
+            // "*.example.com" matches the sub domains and the bare domain "example.com" itself.
+            String domain = pattern.substring(2);
+            return h.equals(domain) || h.endsWith("." + domain);
         }
     }
 
@@ -181,12 +188,10 @@ final class HostAllowListProxy implements AutoCloseable {
                 initial = rewritten.toString().getBytes(StandardCharsets.ISO_8859_1);
             }
 
-            if (isAllowed(host)) {
+            if (isAllowed(host) || isGrantedForSession(host)) {
                 log.info("{}Shell sandbox: ongoing network access to {}:{}{}", ColorEnum.BOLD_HIGH_INTENSITY_GREEN, host, port, ColorEnum.RESET);
-            } else if (askUserOnce(host, port)) {
-                log.info("{}Shell sandbox: network access to {}:{} granted once by the user{}", ColorEnum.BOLD_HIGH_INTENSITY_GREEN, host, port, ColorEnum.RESET);
-            } else {
-                log.warn("{}Shell sandbox: blocked network access to {}:{}{}", ColorEnum.BOLD_HIGH_INTENSITY_RED, host, port, ColorEnum.RESET);
+            } else if (!askUser(host, port)) {
+                // askUser has already logged the decision.
                 reply(out, 403, "Host " + host + " is not in AGENT_SHELL_SANDBOX_ALLOWED_HOSTS");
                 return;
             }
@@ -223,13 +228,44 @@ final class HostAllowListProxy implements AutoCloseable {
         }
     }
 
+    private static String hostKey(String host) {
+        String h = host.toLowerCase(Locale.ROOT);
+        return h.endsWith(".") ? h.substring(0, h.length() - 1) : h;
+    }
+
+    /** True if the user answered "all" for exactly this host name earlier (sub domains are not covered). */
+    private boolean isGrantedForSession(String host) {
+        return sessionGranted.contains(hostKey(host));
+    }
+
     /**
-     * Asks the user whether a host that is not on the allow list may be reached by this one connection. Waits at most
-     * {@link ConsolePermissionPrompt#TIMEOUT_MS} for an answer; no answer (or anything but yes) means the connection stays blocked. The grant is never
-     * remembered.
+     * Asks the user whether a host that is not on the allow list may be reached. Waits at most
+     * {@link ConsolePermissionPrompt#TIMEOUT_MS} for an answer; no answer (or anything but yes/all) means the connection stays blocked.
+     * "yes" only covers this one connection; "all" remembers the exact host name, so all following requests to it pass
+     * without another question until the application exits.
      */
-    private static boolean askUserOnce(String host, int port) {
-        return ConsolePermissionPrompt.ask("Sandbox blocked network access to " + host + ":" + port + ". Allow once?");
+    private boolean askUser(String host, int port) {
+        return ConsolePermissionPrompt.runExclusively(() -> {
+            // Another connection may have been granted "all" for this host while this one waited for the prompt.
+            if (isGrantedForSession(host)) return true;
+            ConsolePermissionPrompt.Answer answer = ConsolePermissionPrompt.askLocked(
+                    "Sandbox blocked network access to " + host + ":" + port + ". Allow once (yes), or all requests to " + host + " (all)?", true);
+            switch (answer) {
+                case ALL -> {
+                    sessionGranted.add(hostKey(host));
+                    log.info("{}Shell sandbox: network access to {} granted for all following requests by the user{}", ColorEnum.BOLD_HIGH_INTENSITY_GREEN, host, ColorEnum.RESET);
+                    return true;
+                }
+                case YES -> {
+                    log.info("{}Shell sandbox: network access to {}:{} granted once by the user{}", ColorEnum.BOLD_HIGH_INTENSITY_GREEN, host, port, ColorEnum.RESET);
+                    return true;
+                }
+                default -> {
+                    log.warn("{}Shell sandbox: blocked network access to {}:{}{}", ColorEnum.BOLD_HIGH_INTENSITY_RED, host, port, ColorEnum.RESET);
+                    return false;
+                }
+            }
+        });
     }
 
     /** Reads up to and including the blank line that ends the request head. */
