@@ -22,7 +22,6 @@ import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.content.Media;
 import org.springframework.ai.google.genai.GoogleGenAiChatModel;
 import org.springframework.ai.google.genai.GoogleGenAiChatOptions;
-import org.springframework.ai.google.genai.common.GoogleGenAiThinkingLevel;
 import org.springframework.ai.image.ImageModel;
 import org.springframework.ai.image.ImagePrompt;
 import org.springframework.ai.image.ImageResponse;
@@ -156,12 +155,16 @@ public class AgentOperator {
         ToolCallingChatOptions toolCallingChatOptions = toolCallingChatOptionsBuilder.toolCallbacks(toolCallbacks).build();
         String logPrefix = ColorEnum.getRandomColor() + "[" + taskCall.subagent_type() + "]" + ColorEnum.RESET;
         publish(new AgentResponse(logPrefix, taskCall, systemMessage, userMessage));
-        ChatResponse chatResponse = processCall(toolCallingChatOptions, logPrefix, conversationId, List.of(systemMessage, userMessage));
+        try {
+            ChatResponse chatResponse = processCall(toolCallingChatOptions, logPrefix, conversationId, List.of(systemMessage, userMessage));
 
-        if (chatResponse.getResult() != null) {
-            return chatResponse.getResult().getOutput().getText();
-        } else {
-            return "No Response.";
+            if (chatResponse.getResult() != null) {
+                return chatResponse.getResult().getOutput().getText();
+            } else {
+                return "No Response.";
+            }
+        } catch (Exception e) {
+            return e.getMessage();
         }
     }
 

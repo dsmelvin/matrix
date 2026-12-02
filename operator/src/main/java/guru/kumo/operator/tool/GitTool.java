@@ -13,6 +13,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -46,7 +47,7 @@ import java.util.regex.Pattern;
  * AGENT_GIT_ALLOW_PUSH=false
  * AGENT_GIT_PROTECTED_BRANCHES=main,master,release/*
  * AGENT_GIT_SSH_KEY=~/.ssh/matrix_deploy_key
- * AGENT_GIT_SSH_KNOWN_HOSTS=~/.ssh/known_hosts
+ * AGENT_GIT_SSH_KNOWN_HOSTS=~/.ssh/known_hosts   (a new server's host key is added after the user approves it)
  * AGENT_GIT_HTTPS_TOKEN=
  * </pre>
  * The configuration of a repository is trusted to be what git itself needs (remotes, user, diff drivers ...), so only
@@ -113,6 +114,7 @@ public class GitTool {
         this.protectedBranches = branches.isEmpty() ? List.of("main", "master") : branches;
         this.sshKey = envPath(ENV_SSH_KEY);
         this.sshKnownHosts = envPath(ENV_SSH_KNOWN_HOSTS);
+        prepareKnownHosts(sshKnownHosts);
         String token = EnvFileLoader.getenv(ENV_HTTPS_TOKEN);
         this.httpsToken = token == null || token.isBlank() ? null : token.strip();
     }
@@ -164,7 +166,8 @@ public class GitTool {
         try {
             Path repo = resolveRepository(repository);
             List<String> arguments = List.copyOf(args);
-            validate(arguments, repo);
+            List<SshTarget> sshTargets = validate(arguments, repo);
+            confirmHostKeys(sshTargets);
 
             long timeoutMs = timeout != null ? Math.max(1, Math.min(timeout, MAX_TIMEOUT_MS)) : DEFAULT_TIMEOUT_MS;
             Result result = run(repo, arguments, timeoutMs);
@@ -215,7 +218,8 @@ public class GitTool {
         return allowedDirectories.stream().anyMatch(path::startsWith);
     }
 
-    private void validate(List<String> args, Path repo) throws IOException, InterruptedException {
+    /** @return the ssh servers the command is going to contact (empty for local commands and https remotes) */
+    private List<SshTarget> validate(List<String> args, Path repo) throws IOException, InterruptedException {
         String sub = args.get(0);
         boolean network = NETWORK_COMMANDS.contains(sub);
         if (!LOCAL_COMMANDS.contains(sub) && !network && !sub.equals("remote")) {
@@ -245,8 +249,9 @@ public class GitTool {
         if (sub.equals("remote")) {
             validateRemoteCommand(args);
         } else if (network) {
-            validateNetworkCommand(sub, args, repo);
+            return validateNetworkCommand(sub, args, repo);
         }
+        return List.of();
     }
 
     /** git accepts unambiguous abbreviations of long options, so every prefix of a denied option is denied too. */
@@ -276,7 +281,7 @@ public class GitTool {
         }
     }
 
-    private void validateNetworkCommand(String sub, List<String> args, Path repo) throws IOException, InterruptedException {
+    private List<SshTarget> validateNetworkCommand(String sub, List<String> args, Path repo) throws IOException, InterruptedException {
         List<String> rest = args.subList(1, args.size());
         List<String> positional = positionals(rest, VALUE_OPTIONS);
         boolean push = sub.equals("push");
@@ -316,6 +321,7 @@ public class GitTool {
             }
         }
 
+        Set<SshTarget> sshTargets = new LinkedHashSet<>();
         for (String remote : remotes) {
             List<String> urlArgs = new ArrayList<>(List.of("remote", "get-url"));
             if (push) urlArgs.add("--push");
@@ -326,8 +332,11 @@ public class GitTool {
             }
             for (String url : lines(urls)) {
                 requireAllowedHost(url, "remote '" + remote + "'");
+                SshTarget target = sshTargetOf(url);
+                if (target != null) sshTargets.add(target);
             }
         }
+        return List.copyOf(sshTargets);
     }
 
     private GitDeniedException unknownRemote(String token) {
@@ -565,13 +574,144 @@ public class GitTool {
         }
     }
 
-    /** ssh without agent, without ~/.ssh/config and prompts; only the configured key is offered. */
+    /**
+     * ssh without agent, without ~/.ssh/config and prompts; only the configured key is offered. Host keys are always
+     * checked strictly: ssh itself never adds a host to known_hosts, that only happens in {@link #confirmHostKeys}
+     * after the user agreed.
+     */
     private String sshCommand() {
         StringBuilder ssh = new StringBuilder("ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none"
                 + " -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ClearAllForwardings=yes");
         if (sshKey != null) ssh.append(" -i ").append(shellQuote(sshKey.toString()));
         if (sshKnownHosts != null) ssh.append(" -o UserKnownHostsFile=").append(shellQuote(sshKnownHosts.toString()));
         return ssh.toString();
+    }
+
+    /** An ssh server a git command is going to connect to. */
+    private record SshTarget(String host, int port) {
+        /** The name ssh uses for it in known_hosts. */
+        String knownHostsName() {
+            return port == 22 ? host : "[" + host + "]:" + port;
+        }
+    }
+
+    /** Server of an ssh:// URL or an scp-like "user@host:path"; null for https and everything else. */
+    static SshTarget sshTargetOf(String url) {
+        String value = url.strip();
+        if (value.contains("://")) {
+            try {
+                URI uri = URI.create(value);
+                if (uri.getHost() == null || !"ssh".equalsIgnoreCase(uri.getScheme())) return null;
+                return new SshTarget(uri.getHost().toLowerCase(Locale.ROOT), uri.getPort() > 0 ? uri.getPort() : 22);
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+        }
+        String host = hostOf(value);
+        return host == null ? null : new SshTarget(host.toLowerCase(Locale.ROOT), 22);
+    }
+
+    /**
+     * Makes sure the host key of every ssh server is in the known_hosts file ({@link #ENV_SSH_KNOWN_HOSTS}). For a
+     * server that is not in it yet, the key is fetched with ssh-keyscan, its fingerprints are shown to the user and the
+     * key is only added if the user agrees. Without the user's yes (no answer in time, or no) the command is not run.
+     * Without {@link #ENV_SSH_KNOWN_HOSTS} nothing is added and ssh refuses unknown servers.
+     */
+    private void confirmHostKeys(List<SshTarget> targets) throws IOException, InterruptedException {
+        if (sshKnownHosts == null) return;
+        for (SshTarget target : targets) {
+            Result known = exec(List.of("ssh-keygen", "-F", target.knownHostsName(), "-f", sshKnownHosts.toString()), null, 15_000);
+            if (known.exitCode == 0 && !known.stdout.isBlank()) continue;
+
+            Result scan = exec(List.of("ssh-keyscan", "-T", "10", "-p", String.valueOf(target.port()), target.host()), null, 30_000);
+            String keys = scan.stdout.lines().map(String::strip).filter(l -> !l.isEmpty() && !l.startsWith("#"))
+                    .reduce("", (a, b) -> a + b + "\n");
+            if (keys.isEmpty()) {
+                throw new GitDeniedException("The host key of " + target.knownHostsName() + " is not in " + sshKnownHosts
+                        + " and could not be retrieved with ssh-keyscan" + (scan.stderr.isBlank() ? "." : ": " + scan.stderr.strip()));
+            }
+            Result fingerprints = exec(List.of("ssh-keygen", "-l", "-f", "-"), keys, 15_000);
+            String shown = fingerprints.exitCode == 0 && !fingerprints.stdout.isBlank() ? fingerprints.stdout.strip() : keys.strip();
+
+            boolean trusted = ConsolePermissionPrompt.ask("Git: the authenticity of host '" + target.knownHostsName()
+                    + "' can't be established. Its host key fingerprints are:\n" + shown
+                    + "\nTrust this host and add it to " + sshKnownHosts + "?");
+            if (!trusted) {
+                throw new GitDeniedException("The user did not trust the host key of " + target.knownHostsName()
+                        + " (rejected or no answer in time). Nothing was added to known_hosts and git was not run. "
+                        + "Ask the user to retry and answer yes if the fingerprints are right.");
+            }
+            appendKnownHosts(keys);
+            log.info("Git tool: added the host key of {} to {} after user approval", target.knownHostsName(), sshKnownHosts);
+        }
+    }
+
+    private void appendKnownHosts(String lines) throws IOException {
+        boolean needsNewline = false;
+        if (Files.size(sshKnownHosts) > 0) {
+            byte[] content = Files.readAllBytes(sshKnownHosts);
+            needsNewline = content[content.length - 1] != '\n';
+        }
+        Files.writeString(sshKnownHosts, (needsNewline ? "\n" : "") + lines, StandardCharsets.UTF_8,
+                java.nio.file.StandardOpenOption.APPEND);
+    }
+
+    /** Runs a helper program (ssh-keygen, ssh-keyscan) with a minimal environment and an optional stdin. */
+    private Result exec(List<String> command, String stdin, long timeoutMs) throws IOException, InterruptedException {
+        ProcessBuilder builder = new ProcessBuilder(command);
+        Map<String, String> original = new LinkedHashMap<>(builder.environment());
+        builder.environment().clear();
+        for (String key : List.of("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "SystemRoot", "USERPROFILE")) {
+            if (original.containsKey(key)) builder.environment().put(key, original.get(key));
+        }
+        if (stdin == null) {
+            builder.redirectInput(ProcessBuilder.Redirect.from(Path.of(isWindows() ? "NUL" : "/dev/null").toFile()));
+        }
+        Process process = builder.start();
+        if (stdin != null) {
+            try (var in = process.getOutputStream()) {
+                in.write(stdin.getBytes(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                // process ended early, the exit code tells
+            }
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        Thread outThread = capture(process.getInputStream(), out);
+        Thread errThread = capture(process.getErrorStream(), err);
+        boolean completed = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+        if (!completed) {
+            process.destroyForcibly();
+            process.waitFor(2, TimeUnit.SECONDS);
+        }
+        outThread.join(2000);
+        errThread.join(2000);
+        return new Result(completed ? process.exitValue() : -1, out.toString(StandardCharsets.UTF_8),
+                err.toString(StandardCharsets.UTF_8), !completed);
+    }
+
+    /** Creates the known_hosts file (and its directory) when missing so approved host keys can be recorded in it. */
+    private static void prepareKnownHosts(Path file) {
+        if (file == null) return;
+        try {
+            Path parent = file.getParent();
+            if (parent != null && !Files.isDirectory(parent)) {
+                Files.createDirectories(parent);
+            }
+            if (!Files.exists(file)) {
+                Files.createFile(file);
+                try {
+                    Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+                } catch (UnsupportedOperationException ignored) {
+                    // not a POSIX file system
+                }
+            }
+            if (!Files.isWritable(file)) {
+                log.warn("Git tool: {} is not writable, new host keys cannot be recorded in it", file);
+            }
+        } catch (IOException e) {
+            log.warn("Git tool: cannot prepare known_hosts file {}: {}", file, e.getMessage());
+        }
     }
 
     private static String shellQuote(String value) {

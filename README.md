@@ -206,6 +206,11 @@ remove `Bash`) when the agent only needs git, for example to commit or push a br
 - **Credentials**: your ssh-agent, keychain and `~/.ssh` are not used. Only `AGENT_GIT_SSH_KEY` (+
   `AGENT_GIT_SSH_KNOWN_HOSTS`) for `ssh://` / `git@host:` remotes and `AGENT_GIT_HTTPS_TOKEN` for `https://` remotes
   are, so give them a key or token that can only reach what the agent may push to.
+- **known_hosts**: ssh always checks host keys strictly. With `AGENT_GIT_SSH_KNOWN_HOSTS` set, the file is created if
+  missing, and when a git command would contact a server that is not in it, the key is fetched with `ssh-keyscan` and
+  its fingerprints are shown to you. Only if you answer yes is it added; no or no answer within the prompt timeout
+  means the git command is not run. A key that changes later is always rejected. Without the setting, unknown hosts are
+  refused. Only hosts in `AGENT_GIT_ALLOWED_REMOTE_HOSTS` are ever contacted.
 
 ```properties
 AGENT_GIT_ALLOWED_REMOTE_HOSTS=bitbucket.rks-cloud.com
