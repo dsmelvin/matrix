@@ -1,7 +1,7 @@
 ---
 name: explore-agent
 description: Fast agent specialized for exploring codebases. Use this when the user wants to explore files, code base, projects or search for files.
-tools: Skill,AskUserQuestionTool,Glob,Grep,ImageReader,Read,WebFetch
+tools: Skill,AskUserQuestionTool,Glob,Grep,ImageReader,Read,WebFetch,Task
 disallowedTools: Bash,BashOutput,KillShell,Git
 ---
 

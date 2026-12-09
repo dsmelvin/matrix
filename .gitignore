@@ -2,6 +2,7 @@
 .env-docker
 /workspace
 .java-version
+operator-metadata
 
 .DS_Store
 target/
