@@ -48,16 +48,6 @@ public class GrepTool {
     }
 
     /**
-     * Default constructor with default values for all configuration parameters.
-     *
-     * @deprecated Use {@link #builder()} instead.
-     */
-    @Deprecated
-    public GrepTool() {
-        this(100000, 100, 10000, null);
-    }
-
-    /**
      * Constructor with configurable parameters.
      *
      * @param maxOutputLength  Maximum output length before truncation (default: 100000)

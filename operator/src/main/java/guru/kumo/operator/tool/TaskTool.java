@@ -49,42 +49,6 @@ public class TaskTool {
             - Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent
             - If the agent description mentions that it should be used proactively, then you should try your best to use it without the user having to ask for it first. Use your judgement.
             - If the user specifies that they want you to run agents "in parallel", you MUST send a single message with multiple Task tool use content blocks. For example, if you need to launch both a code-reviewer agent and a test-runner agent in parallel, send a single message with both tool calls.
-            
-            Example usage:
-            
-            <example_agent_descriptions>
-            "code-reviewer": use this agent after you are done writing a signficant piece of code
-            "greeting-responder": use this agent when to respond to user greetings with a friendly joke
-            </example_agent_description>
-            
-            <example>
-            user: "Please write a function that checks if a number is prime"
-            assistant: Sure let me write a function that checks if a number is prime
-            assistant: First let me use the Write tool to write a function that checks if a number is prime
-            assistant: I'm going to use the Write tool to write the following code:
-            <code>
-            function isPrime(n) {
-            if (n <= 1) return false
-            for (let i = 2; i * i <= n; i++) {
-            	if (n %% i === 0) return false
-            }
-            return true
-            }
-            </code>
-            <commentary>
-            Since a signficant piece of code was written and the task was completed, now use the code-reviewer agent to review the code
-            </commentary>
-            assistant: Now let me use the code-reviewer agent to review the code
-            assistant: Uses the Task tool to launch the code-reviewer agent
-            </example>
-            
-            <example>
-            user: "Hello"
-            <commentary>
-            Since the user is greeting, use the greeting-responder agent to respond with a friendly joke
-            </commentary>
-            assistant: "I'm going to use the Task tool to launch the greeting-responder agent"
-            </example>
             """;
 
     @Slf4j
@@ -92,8 +56,8 @@ public class TaskTool {
         private final TaskRepository taskRepository;
         private final AgentOperator agentOperator;
 
-        private Map<String, AgentProfile> agentProfileMap;
-        private Map<String, SkillProfile> skillProfileMap;
+        private final Map<String, AgentProfile> agentProfileMap;
+        private final Map<String, SkillProfile> skillProfileMap;
 
         public TaskFunction(AgentOperator agentOperator, Map<String, AgentProfile> agentProfileMap, Map<String, SkillProfile> skillProfileMap, TaskRepository taskRepository) {
             this.agentProfileMap = agentProfileMap;
@@ -146,8 +110,8 @@ public class TaskTool {
 
             SystemMessage systemMessage = SystemMessage.builder().text(agentProfile.getContent() + preloadedSkillsSystemSuffix).build();
             UserMessage userMessage = UserMessage.builder().text(taskCall.prompt()).build();
-            String conversationId = String.format("%s-%s", taskCall.subagent_type(), UUID.randomUUID().toString().replace("-", ""));
-            return agentOperator.processSubAgentRequest(conversationId, taskCall, systemMessage, userMessage);
+            String conversationId = String.format("%s-%s_%s", taskCall.conversationId(), UUID.randomUUID().toString().replace("-", ""), taskCall.subagent_type());
+            return agentOperator.processSubAgentRequest(conversationId, taskCall.withConversationId(conversationId), systemMessage, userMessage);
         }
     }
 

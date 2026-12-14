@@ -54,7 +54,7 @@ public class ConsoleChannel extends Thread implements Channel {
                         consoleOutput(agentResponse.getLogPrefix(), agentResponse.getMessageList());
                 case AGENT -> agent(agentResponse.getLogPrefix(), agentResponse.getChatResponse());
                 case SUBAGENT ->
-                        subagent(agentResponse.getLogPrefix(), agentResponse.getSystemMessage(), agentResponse.getUserMessage());
+                        subagent(agentResponse.getLogPrefix(), agentResponse.getTaskCall().conversationId(), agentResponse.getSystemMessage(), agentResponse.getUserMessage());
                 case TODO -> todos(agentResponse.getTodos());
                 case TOOL_CALL -> toolCallToString(agentResponse.getLogPrefix(), agentResponse.getToolCall());
                 case TOOL_RESPONSE ->
@@ -150,7 +150,8 @@ public class ConsoleChannel extends Thread implements Channel {
         }
     }
 
-    private void subagent(String logPrefix, SystemMessage systemMessage, UserMessage userMessage) {
+    private void subagent(String logPrefix, String conversationId, SystemMessage systemMessage, UserMessage userMessage) {
+        updateView(String.format("%s%s[Conversation Id]:[%s]%s", logPrefix, ColorEnum.ORANGE, conversationId, ColorEnum.RESET));
         updateView(String.format("%s%s[SYSTEM]:[%n%s%n]%s%n", logPrefix, ColorEnum.ORANGE, systemMessage.getText(), ColorEnum.RESET));
         updateView(String.format("%s%s[USER]:[%n%s%n]%s%n", logPrefix, ColorEnum.BOLD_CYAN, userMessage.getText(), ColorEnum.RESET));
     }

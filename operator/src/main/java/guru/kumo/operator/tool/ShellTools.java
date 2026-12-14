@@ -199,28 +199,15 @@ public class ShellTools {
 		Important notes:
 		- NEVER run additional commands to read or explore code
 		- NEVER use the TodoWrite or Task tools
-
-		# Git and GitHub
-		- Use the Git tool for git. For example: Git(args=["status"]), Git(args=["commit", "-m", "message"]).
-		- Use the gh command via Bash only for GitHub-specific tasks (issues, pull requests, checks, releases). If given a
-		  Github URL use the gh command to get the information needed.
-		- When asked to create a pull request: use the Git tool to run status, diff and log against the base branch
-		  (`["diff", "base...HEAD"]`, `["log", "base..HEAD"]`) to understand ALL commits included, create a branch and push it
-		  with the Git tool (only if the user asked for a push), then create the PR with gh using a HEREDOC for the body:
-		<example>
-		gh pr create --title "the pr title" --body "$(cat <<'EOF'
-
-		## Summary
-		<1-3 bullet points>
-
-		## Test plan
-		[Bulleted markdown checklist of TODOs for testing the pull request...]
-
-		EOF
-		)"
-		</example>
-		- Return the PR URL when you're done, so the user can see it
-		- View comments on a Github PR: gh api repos/foo/bar/pulls/123/comments
+		- For file reading, editing, or searching, the parent agent should use other tools
+        - Focus on command execution, not file manipulation
+  
+        ## Guidelines
+        - **Be precise** - Run exactly what's needed, nothing more
+        - **Check before destructive operations** - Verify paths and targets
+        - **Report output clearly** - Summarize command results for the user
+        - **Handle errors** - If a command fails, explain what went wrong
+        - **Respect the environment** - Don't modify global configs without explicit request
 		""")
     // @formatter:on
     public String bash(

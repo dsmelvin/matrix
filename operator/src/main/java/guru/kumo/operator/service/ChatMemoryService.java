@@ -77,7 +77,7 @@ public class ChatMemoryService {
     }
 
     public String createConversationId() {
-        return UUID.randomUUID().toString();
+        return UUID.randomUUID().toString().replace("-", "");
     }
 
     private void saveSessionMemoryFile() {
@@ -89,7 +89,7 @@ public class ChatMemoryService {
                     StreamUtils.copy(chatMessageListCodec.serialize(getChatMemory(conversationId)).getBytes(), fileOutputStream);
                     fileOutputStream.write("\n".getBytes(StandardCharsets.UTF_8));
                     fileOutputStream.flush();
-                    log.info("Session memory file saved successfully. {}", sessionMemoryFile.getAbsolutePath());
+                    log.info("{} saved.", sessionMemoryFile.getAbsolutePath());
                 } catch (IOException e) {
                     log.error("Session memory file could not be saved.", e);
                 }
@@ -106,10 +106,10 @@ public class ChatMemoryService {
                     LocalDateTime now = LocalDateTime.now();
                     DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss");
                     String timestamp = now.format(formatter);
-                    String fileName = sessionMemoryPath.getAbsolutePath() + "/session-memory-" + timestamp + "-" + conversationId + ".json";
+                    String fileName = sessionMemoryPath.getAbsolutePath() + "/" + conversationId + "-" + timestamp + ".json";
                     sessionMemoryFile = new File(fileName);
                     if (sessionMemoryFile.exists() || sessionMemoryFile.createNewFile()) {
-                        log.info("Session memory file opened. {}", fileName);
+                        log.debug("Session memory file opened. {}", fileName);
                     }
                 }
             }

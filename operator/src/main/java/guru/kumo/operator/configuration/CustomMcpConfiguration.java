@@ -101,7 +101,7 @@ public class CustomMcpConfiguration {
 
         McpSyncClient client = McpClient.sync(transport)
                 .clientInfo(McpSchema.Implementation.builder(name, "1.0.0").build())
-                .requestTimeout(Duration.ofSeconds(20))
+                .requestTimeout(Duration.ofSeconds(60))
                 .build();
 
         client.initialize();

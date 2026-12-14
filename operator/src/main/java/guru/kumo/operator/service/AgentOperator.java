@@ -27,7 +27,6 @@ import org.springframework.ai.image.ImagePrompt;
 import org.springframework.ai.image.ImageResponse;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
 import org.springframework.ai.model.tool.ToolCallingManager;
-import org.springframework.ai.model.tool.ToolExecutionResult;
 import org.springframework.ai.openai.OpenAiChatModel;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
@@ -66,7 +65,7 @@ public class AgentOperator {
     private final CustomMcpConfiguration customMcpConfiguration;
     private final ChatMemoryService chatMemoryService;
     private final InterruptController interruptController;
-    private final ToolCallingManager toolCallingManager;
+    private final OperatorToolCallingManager toolCallingManager;
     private final ToolCallingChatOptions.Builder<? extends ToolCallingChatOptions.Builder<?>> toolCallingChatOptionsBuilder;
     private final Set<ToolCallback> allowedTools;
     private final List<ToolCallback> builtInCallbackToolList;
@@ -100,7 +99,7 @@ public class AgentOperator {
         this.builtInCallbackToolList.forEach(toolCallback -> builtInCallbackToolMap.put(toolCallback.getToolDefinition().name(), toolCallback));
         this.allowedTools = Arrays.stream(agentToolList).filter(builtInCallbackToolMap::containsKey).map(builtInCallbackToolMap::get).collect(Collectors.toSet());
 
-        this.toolCallingManager = OperatorToolCallingManager.builder().terminal(terminal).interruptController(interruptController).maxCallsPerTool(200).maxTotalToolCalls(1000).build();
+        this.toolCallingManager = OperatorToolCallingManager.builder().terminal(terminal).interruptController(interruptController).build();
         if (chatModel instanceof OpenAiChatModel) {
             this.toolCallingChatOptionsBuilder = ((OpenAiChatModel) chatModel).getOptions().mutate().timeout(Duration.ofMinutes(30)).parallelToolCalls(true);
         } else if (chatModel instanceof GoogleGenAiChatModel) {
@@ -170,7 +169,7 @@ public class AgentOperator {
 
     public ChatResponse processCall(String logPrefix, String conversationId, List<Message> messages) {
         List<ToolCallback> toolCallbacks = builtInCallbackToolList.stream().filter(allowedTools::contains).collect(Collectors.toList());
-        ToolCallingChatOptions toolCallingChatOptions = toolCallingChatOptionsBuilder.toolCallbacks(toolCallbacks).build();
+        ToolCallingChatOptions toolCallingChatOptions = toolCallingChatOptionsBuilder.toolCallbacks(toolCallbacks).toolContext("conversationId", conversationId).build();
         return processCall(toolCallingChatOptions, logPrefix, conversationId, messages);
     }
 
@@ -197,17 +196,17 @@ public class AgentOperator {
     private ChatResponse processToolCall(ToolCallingChatOptions toolCallingChatOptions, String logPrefix, String conversationId, ChatResponse chatResponse) {
         while (chatResponse.hasToolCalls() && chatResponse.getResult() != null) {
             chatResponse.getResult().getOutput().getToolCalls().forEach(toolCall -> publish(new AgentResponse(logPrefix, toolCall)));
-            ToolExecutionResult toolExecutionResult;
+            ToolResponseMessage toolResponseMessage;
             try {
                 interruptController.checkCancelled();
-                toolExecutionResult = toolCallingManager.executeToolCalls(new Prompt(chatMemoryService.getChatMemory(conversationId), toolCallingChatOptions), chatResponse);
+                toolResponseMessage = toolCallingManager.executeToolCalls(new Prompt(chatMemoryService.getChatMemory(conversationId), toolCallingChatOptions), chatResponse, conversationId);
             } catch (CancellationException e) {
                 // The assistant message with the tool calls is already in the memory. Every tool call needs a response,
                 // otherwise the next request to the model is rejected.
                 chatMemoryService.addChatMemory(conversationId, interruptedToolResponses(chatResponse));
                 throw e;
             }
-            chatResponse = processCall(toolCallingChatOptions, logPrefix, conversationId, processImageReaderTool(logPrefix, List.of(toolExecutionResult.conversationHistory().getLast())));
+            chatResponse = processCall(toolCallingChatOptions, logPrefix, conversationId, processImageReaderTool(logPrefix, toolResponseMessage));
         }
         return chatResponse;
     }
@@ -219,39 +218,33 @@ public class AgentOperator {
         return ToolResponseMessage.builder().responses(responses).build();
     }
 
-    private List<Message> processImageReaderTool(String logPrefix, List<Message> conversationHistory) {
+    private List<Message> processImageReaderTool(String logPrefix, ToolResponseMessage toolResponseMessage) {
+        // Spring AI 2.1 copies the responses into message parts when build() is called, so the
+        // list must be fully populated before building the ToolResponseMessage.
         ArrayList<Message> messageArrayList = new ArrayList<>();
-        conversationHistory.forEach(conversationHistoryMessage -> {
-            if (conversationHistoryMessage instanceof ToolResponseMessage toolResponseMessage) {
-                // Spring AI 2.1 copies the responses into message parts when build() is called, so the
-                // list must be fully populated before building the ToolResponseMessage.
-                ArrayList<ToolResponseMessage.ToolResponse> toolResponseArrayList = new ArrayList<>();
-                ArrayList<Message> imageMessageArrayList = new ArrayList<>();
-                toolResponseMessage.getResponses().forEach(toolCallResponse -> {
-                    if (toolCallResponse.name().equals(ImageReaderTool.TOOL_NAME)) {
-                        String imagePathName = toolCallResponse.responseData().replace("\"", "");
-                        ToolResponseMessage.ToolResponse newToolResponse;
-                        try {
-                            imageMessageArrayList.add(decodeAndDescribeImage(imagePathName));
-                            newToolResponse = new ToolResponseMessage.ToolResponse(toolCallResponse.id(), toolCallResponse.name(),
-                                    "{\"result\": \"Success to load " + imagePathName + "\"}");
-                        } catch (Exception e) {
-                            newToolResponse = new ToolResponseMessage.ToolResponse(toolCallResponse.id(), toolCallResponse.name(),
-                                    "{\"result\": \"Failed to load " + imagePathName + "\"}");
-                        }
-                        toolResponseArrayList.add(newToolResponse);
-                        publish(new AgentResponse(logPrefix, newToolResponse));
-                    } else {
-                        toolResponseArrayList.add(toolCallResponse);
-                        publish(new AgentResponse(logPrefix, toolCallResponse));
-                    }
-                });
-                messageArrayList.add(ToolResponseMessage.builder().responses(toolResponseArrayList).build());
-                messageArrayList.addAll(imageMessageArrayList);
+        ArrayList<ToolResponseMessage.ToolResponse> toolResponseArrayList = new ArrayList<>();
+        ArrayList<Message> imageMessageArrayList = new ArrayList<>();
+        toolResponseMessage.getResponses().forEach(toolCallResponse -> {
+            if (toolCallResponse.name().equals(ImageReaderTool.TOOL_NAME)) {
+                String imagePathName = toolCallResponse.responseData().replace("\"", "");
+                ToolResponseMessage.ToolResponse newToolResponse;
+                try {
+                    imageMessageArrayList.add(decodeAndDescribeImage(imagePathName));
+                    newToolResponse = new ToolResponseMessage.ToolResponse(toolCallResponse.id(), toolCallResponse.name(),
+                            "{\"result\": \"Success to load " + imagePathName + "\"}");
+                } catch (Exception e) {
+                    newToolResponse = new ToolResponseMessage.ToolResponse(toolCallResponse.id(), toolCallResponse.name(),
+                            "{\"result\": \"Failed to load " + imagePathName + "\"}");
+                }
+                toolResponseArrayList.add(newToolResponse);
+                publish(new AgentResponse(logPrefix, newToolResponse));
             } else {
-                messageArrayList.add(conversationHistoryMessage);
+                toolResponseArrayList.add(toolCallResponse);
+                publish(new AgentResponse(logPrefix, toolCallResponse));
             }
         });
+        messageArrayList.add(ToolResponseMessage.builder().responses(toolResponseArrayList).build());
+        messageArrayList.addAll(imageMessageArrayList);
 
         return messageArrayList;
     }

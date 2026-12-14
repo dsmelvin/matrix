@@ -56,14 +56,12 @@ public class GoogleGenAiConfiguration {
             ObjectProvider<ObservationRegistry> observationRegistryProvider) {
 
         GoogleGenAiChatOptions options = GoogleGenAiChatOptions.builder().model(EnvFileLoader.getenv("GOOGLE_GENAI_CHAT_MODEL")).build();
-        ToolCallingManager toolCallingManager = OperatorToolCallingManager.builder().build();
         RetryTemplate retryTemplate = retryTemplateProvider.getIfAvailable(RetryTemplate::new);
         ObservationRegistry observationRegistry = observationRegistryProvider.getIfAvailable(() -> ObservationRegistry.NOOP);
 
         return GoogleGenAiChatModel.builder()
                 .genAiClient(googleGenAiClient)
                 .options(options)
-                .toolCallingManager(toolCallingManager)
                 .retryTemplate(retryTemplate)
                 .observationRegistry(observationRegistry)
                 .build();
