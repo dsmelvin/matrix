@@ -49,6 +49,6 @@ public class SkillProfile {
 
     @Override
     public String toString() {
-        return "Base directory for this skill: %s\n\n%s".formatted(baseDirectory, content);
+        return "%s\nBase directory for this skill: %s\n".formatted(content, baseDirectory);
     }
 }
