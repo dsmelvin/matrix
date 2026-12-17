@@ -11,9 +11,7 @@ import guru.kumo.operator.util.EnvFileLoader;
 import guru.kumo.operator.util.Utils;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.LoggerFactory;
-import org.springframework.ai.chat.messages.Message;
-import org.springframework.ai.chat.messages.SystemMessage;
-import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.messages.*;
 import org.springframework.ai.chat.prompt.PromptTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
@@ -87,21 +85,22 @@ public class OperatorShellCommand {
         Optional.ofNullable(loadSystemPrompt(systemPromptFileName)).ifPresent(messageArrayList::add);
         Optional.ofNullable(loadSavedSessionMemoryFile(savedSessionMemoryFileName)).ifPresent(messageArrayList::addAll);
         Optional.ofNullable(loadPromptFile(userPromptFileName)).ifPresent(messageArrayList::add);
-        if (userPrompt != null || userPromptTokens != null) {
+        if (userPrompt != null || !userPromptTokens.isEmpty()) {
             StringBuilder builder = new StringBuilder();
             Optional.ofNullable(userPrompt).map(u -> u + " ").ifPresent(builder::append);
             Optional.ofNullable(userPromptTokens).map(s -> String.join(" ", s)).ifPresent(builder::append);
             if (!builder.isEmpty()) {
                 messageArrayList.add(UserMessage.builder().text(builder.toString().trim()).build());
             }
+            // Ctrl-C while the initial prompt runs cancels it; the console then still starts and waits for input.
+            String conversationId = agentOperatorService.processConsoleInitMessage(messageArrayList);
+            consoleChannel.setConversationId(conversationId);
         }
-        // Ctrl-C while the initial prompt runs cancels it; the console then still starts and waits for input.
-        String conversationId = agentOperatorService.processConsoleInitMessage(messageArrayList);
+
         if (oneShot) {
             // Nothing to go back to in one-shot mode: a cancelled run ends the program.
             if (interruptController.lastTurnCancelled()) interruptController.requestExit();
         } else {
-            consoleChannel.setConversationId(conversationId);
             consoleChannel.start();
         }
     }
@@ -127,6 +126,13 @@ public class OperatorShellCommand {
                 try (FileInputStream fileInputStream = new FileInputStream(savedSessionMemoryFile)) {
                     List<Message> messageList = chatMessageListCodec.deserialize(StreamUtils.copyToString(fileInputStream, StandardCharsets.UTF_8));
                     log.info("Session memory loaded successfully.");
+                    switch (messageList.getLast()) {
+                        case SystemMessage m -> log.info("SystemMessage:{}", m.getText());
+                        case UserMessage m -> log.info("UserMessage:{}", m.getText());
+                        case AssistantMessage m -> log.info("AssistantMessage:{}", m.getText());
+                        case ToolResponseMessage m -> log.info("ToolResponseMessage:{}", m.getResponses().getLast());
+                        default -> log.info("{}", messageList.getLast().getText());
+                    }
                     return messageList;
                 }
             } else {

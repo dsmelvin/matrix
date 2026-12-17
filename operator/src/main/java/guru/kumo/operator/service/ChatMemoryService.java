@@ -2,7 +2,10 @@ package guru.kumo.operator.service;
 
 import guru.kumo.operator.util.Utils;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.MessageType;
+import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.session.*;
 import org.springframework.beans.factory.annotation.Value;
@@ -18,7 +21,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -30,6 +36,8 @@ public class ChatMemoryService {
     private final SessionService sessionService;
     private final String sessionMemoryPathName;
     private final ConcurrentHashMap<String, Session> concurrentHashMap = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, File> sessionMemoryFiles = new ConcurrentHashMap<>();
+    private volatile boolean shutdownSaved;
 
     ChatMemoryService(@Value("${agent.path.memory}") String sessionMemoryPathName) {
         this.sessionMemoryPathName = sessionMemoryPathName;
@@ -41,6 +49,8 @@ public class ChatMemoryService {
     }
 
     public void shutdown() {
+        // Set before saving: a message appended from now on triggers its own save, so none falls between the two.
+        shutdownSaved = true;
         saveSessionMemoryFile();
     }
 
@@ -66,6 +76,11 @@ public class ChatMemoryService {
         messageList.forEach(message -> {
             sessionService.appendMessage(conversationId, message);
         });
+        // A turn that was still running when the memory was saved at shutdown (e.g. a model reply that arrives
+        // after the unwind timeout) must not be lost: write the conversation again.
+        if (shutdownSaved) {
+            saveConversation(conversationId);
+        }
     }
 
     public void removeChatMemory(String conversationId) {
@@ -82,18 +97,66 @@ public class ChatMemoryService {
 
     private void saveSessionMemoryFile() {
         for (String conversationId : concurrentHashMap.keySet()) {
-            if (sessionService.getActiveMessages(conversationId).isEmpty()) continue;
-            File sessionMemoryFile = createSessionMemoryFile(conversationId);
-            if (sessionMemoryFile != null && sessionMemoryFile.exists()) {
-                try (FileOutputStream fileOutputStream = new FileOutputStream(sessionMemoryFile)) {
-                    StreamUtils.copy(chatMessageListCodec.serialize(getChatMemory(conversationId)).getBytes(), fileOutputStream);
-                    fileOutputStream.write("\n".getBytes(StandardCharsets.UTF_8));
-                    fileOutputStream.flush();
-                    log.info("{} saved.", sessionMemoryFile.getAbsolutePath());
-                } catch (IOException e) {
-                    log.error("Session memory file could not be saved.", e);
-                }
+            saveConversation(conversationId);
+        }
+    }
+
+    /**
+     * Writes one conversation to its session file. The file is created on the first save and overwritten by later
+     * ones, so a re-save (see {@link #addChatMemory(String, List)}) never leaves a second file behind.
+     */
+    private synchronized void saveConversation(String conversationId) {
+        List<Message> messages = new ArrayList<>(getChatMemory(conversationId));
+        if (messages.isEmpty()) return;
+        closeUnansweredToolCalls(messages);
+        File sessionMemoryFile = sessionMemoryFiles.get(conversationId);
+        if (sessionMemoryFile == null) {
+            sessionMemoryFile = createSessionMemoryFile(conversationId);
+            if (sessionMemoryFile != null) sessionMemoryFiles.put(conversationId, sessionMemoryFile);
+        }
+        if (sessionMemoryFile != null && sessionMemoryFile.exists()) {
+            try (FileOutputStream fileOutputStream = new FileOutputStream(sessionMemoryFile)) {
+                StreamUtils.copy(chatMessageListCodec.serialize(messages).getBytes(StandardCharsets.UTF_8), fileOutputStream);
+                fileOutputStream.write("\n".getBytes(StandardCharsets.UTF_8));
+                fileOutputStream.flush();
+                log.info("{} saved.", sessionMemoryFile.getAbsolutePath());
+            } catch (IOException e) {
+                log.error("Session memory file could not be saved.", e);
             }
+        }
+    }
+
+    /**
+     * If the conversation ends with an assistant message whose tool calls have no response (the turn was interrupted
+     * or is still running while the process exits), appends a synthetic response for each of them to the given
+     * list, so the saved file can be replayed to the model. The live memory is left untouched: a turn that is still
+     * running may yet add the real responses.
+     */
+    private static void closeUnansweredToolCalls(List<Message> messages) {
+        int lastAssistant = -1;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i).getMessageType() == MessageType.ASSISTANT) {
+                lastAssistant = i;
+                break;
+            }
+        }
+        if (lastAssistant < 0 || !(messages.get(lastAssistant) instanceof AssistantMessage assistantMessage)
+                || !assistantMessage.hasToolCalls()) {
+            return;
+        }
+        Set<String> answered = new HashSet<>();
+        for (Message message : messages.subList(lastAssistant + 1, messages.size())) {
+            if (message instanceof ToolResponseMessage toolResponseMessage) {
+                toolResponseMessage.getResponses().forEach(response -> answered.add(response.id()));
+            }
+        }
+        List<ToolResponseMessage.ToolResponse> missing = assistantMessage.getToolCalls().stream()
+                .filter(toolCall -> !answered.contains(toolCall.id()))
+                .map(toolCall -> new ToolResponseMessage.ToolResponse(toolCall.id(), toolCall.name(),
+                        "The user interrupted this tool call before it completed."))
+                .toList();
+        if (!missing.isEmpty()) {
+            messages.add(ToolResponseMessage.builder().responses(missing).build());
         }
     }
 

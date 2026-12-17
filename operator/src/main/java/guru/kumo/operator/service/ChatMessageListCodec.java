@@ -1,6 +1,7 @@
 package guru.kumo.operator.service;
 
 import org.springframework.ai.chat.messages.*;
+import org.springframework.ai.chat.messages.part.MessagePart;
 import org.springframework.ai.content.Media; // NOTE: verify this package for your Spring AI version —
 import org.springframework.util.MimeType;
 import tools.jackson.core.JsonGenerator;
@@ -75,11 +76,12 @@ public class ChatMessageListCodec {
             }
 
             if (message instanceof AssistantMessage assistantMessage) {
-                if (assistantMessage.getToolCalls() != null && !assistantMessage.getToolCalls().isEmpty()) {
-                    gen.writePOJOProperty("toolCalls", assistantMessage.getToolCalls());
-                }
+                // The ordered parts carry per-part state that the legacy accessors drop, notably
+                // the provider's thought signature (required by Gemini to replay function calls),
+                // reasoning, and stream attributes. Persist them so the message round-trips.
+                writeParts(assistantMessage.getParts(), gen, ctxt);
             } else if (message instanceof ToolResponseMessage toolResponseMessage) {
-                gen.writePOJOProperty("responses", toolResponseMessage.getResponses());
+                writeParts(toolResponseMessage.getParts(), gen, ctxt);
             } else if (message instanceof UserMessage userMessage) {
                 if (userMessage.getMedia() != null && !userMessage.getMedia().isEmpty()) {
                     gen.writeArrayPropertyStart("media");
@@ -91,6 +93,22 @@ public class ChatMessageListCodec {
             }
 
             gen.writeEndObject();
+        }
+
+        /**
+         * Written element by element via {@code ctxt.writeValue} so each part goes through its typed
+         * serializer and gets the polymorphic {@code type} discriminator; a plain POJO list would
+         * lose it to type erasure and fail to round-trip.
+         */
+        private void writeParts(List<MessagePart> parts, JsonGenerator gen, SerializationContext ctxt) {
+            if (parts == null || parts.isEmpty()) {
+                return;
+            }
+            gen.writeArrayPropertyStart("parts");
+            for (MessagePart part : parts) {
+                ctxt.writeValue(gen, part);
+            }
+            gen.writeEndArray();
         }
 
         private void writeMedia(Media media, JsonGenerator gen) {
@@ -153,6 +171,14 @@ public class ChatMessageListCodec {
                             .build();
 
                 case ASSISTANT:
+                    List<MessagePart> assistantParts = readParts(node, ctxt);
+                    if (!assistantParts.isEmpty()) {
+                        return AssistantMessage.builder()
+                                .parts(assistantParts)
+                                .properties(metadata)
+                                .build();
+                    }
+                    // Legacy files (written before parts were persisted): text + toolCalls only.
                     JavaType toolCallListType = ctxt.getTypeFactory()
                             .constructCollectionType(ArrayList.class, AssistantMessage.ToolCall.class);
                     List<AssistantMessage.ToolCall> toolCalls = node.has("toolCalls")
@@ -165,6 +191,14 @@ public class ChatMessageListCodec {
                             .build();
 
                 case TOOL:
+                    List<MessagePart> toolParts = readParts(node, ctxt);
+                    if (!toolParts.isEmpty()) {
+                        return ToolResponseMessage.builder()
+                                .parts(toolParts)
+                                .metadata(metadata)
+                                .build();
+                    }
+                    // Legacy files: plain "responses" list.
                     JavaType responseListType = ctxt.getTypeFactory()
                             .constructCollectionType(ArrayList.class, ToolResponseMessage.ToolResponse.class);
                     List<ToolResponseMessage.ToolResponse> responses = node.has("responses")
@@ -178,6 +212,15 @@ public class ChatMessageListCodec {
                 default:
                     throw new IllegalArgumentException("Unsupported message type: " + messageTypeStr);
             }
+        }
+
+        private List<MessagePart> readParts(JsonNode node, DeserializationContext ctxt) {
+            if (!node.hasNonNull("parts")) {
+                return List.of();
+            }
+            JavaType partListType = ctxt.getTypeFactory()
+                    .constructCollectionType(ArrayList.class, MessagePart.class);
+            return ctxt.readTreeAsValue(node.get("parts"), partListType);
         }
 
         private Media readMedia(JsonNode mediaNode) {
