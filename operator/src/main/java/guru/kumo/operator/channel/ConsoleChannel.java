@@ -65,6 +65,10 @@ public class ConsoleChannel extends Thread implements Channel {
         });
     }
 
+    public void setMessages(List<Message> messages) {
+        chatMemoryService.addChatMemory(conversationId, messages);
+    }
+
     @Override
     public void shutdown() {
         try {

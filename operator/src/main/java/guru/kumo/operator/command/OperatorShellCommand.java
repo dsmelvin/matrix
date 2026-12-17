@@ -95,6 +95,8 @@ public class OperatorShellCommand {
             // Ctrl-C while the initial prompt runs cancels it; the console then still starts and waits for input.
             String conversationId = agentOperatorService.processConsoleInitMessage(messageArrayList);
             consoleChannel.setConversationId(conversationId);
+        } else {
+            consoleChannel.setMessages(messageArrayList);
         }
 
         if (oneShot) {
